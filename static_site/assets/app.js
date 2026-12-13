@@ -62,7 +62,20 @@ const bucketLabels = {
 
 const bucketOrder = ["never", "gt24", "12-24", "6-12", "1-6", "lt1"];
 
+const bucketFromExport = {
+  "Never plowed (before cutoff)": "never",
+  "> 24 hours": "gt24",
+  "12–24 hours": "12-24",
+  "6–12 hours": "6-12",
+  "1–6 hours": "1-6",
+  "< 1 hour": "lt1",
+};
+
 const getBucket = (feature) => {
+  // Prefer the bucket computed at export time (relative to the snapshot);
+  // recomputing against Date.now() relabels all stale data ">24 hours".
+  const exported = bucketFromExport[feature?.properties?.bucket];
+  if (exported) return exported;
   const lastServiced = feature?.properties?.lastserviced;
   if (!lastServiced) return "never";
   const hours = (Date.now() - lastServiced) / (1000 * 60 * 60);
@@ -258,19 +271,47 @@ const bindControls = () => {
 };
 
 const loadRoutes = async () => {
-  try {
-    const response = await fetch(
-      "../../winter_operations_snow_routes_layer0.geojson"
-    );
-    if (!response.ok) throw new Error("Failed to load GeoJSON");
-    geojsonData = await response.json();
-    renderRoutes();
-    updateMetrics();
-  } catch (error) {
+  // Data comes from scripts/export_static_site.py (static_site/data/).
+  // Predictions first (they carry buckets/probabilities), then the plain
+  // snapshot, so the page still renders if predictions are missing.
+  const candidates = ["data/predictions_latest.geojson", "data/live_snapshot.geojson"];
+  let lastError;
+  for (const url of candidates) {
+    try {
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(`Failed to load ${url}`);
+      geojsonData = await response.json();
+      renderRoutes();
+      updateMetrics();
+      showDataAge();
+      return;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  {
+    const error = lastError;
     routeDetails.innerHTML = `
       <p class="muted">Unable to load GeoJSON data. Check the file path.</p>
     `;
     console.error(error);
+  }
+};
+
+const showDataAge = async () => {
+  try {
+    const response = await fetch("data/meta.json");
+    if (!response.ok) return;
+    const meta = await response.json();
+    const pred = meta.predictions || {};
+    if (pred.staleness && pred.staleness !== "fresh") {
+      predictionNote.textContent =
+        `Warning: prediction data is ${pred.staleness} ` +
+        `(newest snapshot ${pred.newest_snapshot_ts || "unknown"}). ` +
+        predictionNote.textContent;
+    }
+  } catch (error) {
+    console.warn("meta.json unavailable", error);
   }
 };
 

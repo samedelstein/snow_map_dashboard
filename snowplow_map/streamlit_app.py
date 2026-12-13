@@ -1,3 +1,8 @@
+"""LEGACY ranking app (per-event ranks + cross-event stability).
+
+Kept for reference; the canonical app is scripts/snowplow_app.py.
+Run from repo root: streamlit run snowplow_map/streamlit_app.py
+"""
 import json
 from pathlib import Path
 
@@ -6,7 +11,9 @@ import pandas as pd
 import pydeck as pdk
 import streamlit as st
 
-from snow_ranking import (
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+from snow_ranking import (  # noqa: E402
     EventRankingConfig,
     answer_for_segment,
     compute_event_start,
@@ -19,9 +26,10 @@ from snow_ranking import (
 # ------------------------------------------------------------
 # Paths (update to your local repo paths)
 # ------------------------------------------------------------
-SNAPSHOTS_PATH = Path(r"C:\Users\samie\snow_map\data\snapshot_snow_routes\snapshots.csv")
-GEOJSON_PATH   = Path(r"C:\Users\samie\snow_map\winter_operations_snow_routes_layer0.geojson")
-ARTIFACT_DIR   = Path(r"C:\Users\samie\snow_map\data\artifacts_snow")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SNAPSHOTS_PATH = REPO_ROOT / "data" / "snapshot_snow_routes" / "snapshots.csv"
+GEOJSON_PATH = REPO_ROOT / "winter_operations_snow_routes_layer0.geojson"
+ARTIFACT_DIR = REPO_ROOT / "data" / "artifacts_snow"
 ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
 
 # Customize per event if you want a precise storm start.
@@ -100,7 +108,6 @@ def _coords_centroid(geom: dict):
     if not geom:
         return None
 
-    gtype = geom.get("type")
     coords = geom.get("coordinates")
 
     pts = []
@@ -391,7 +398,7 @@ def main():
 
         st.pydeck_chart(
             pdk.Deck(layers=[layer], initial_view_state=view_state, tooltip=tooltip),
-            use_container_width=True,
+            width="stretch",
         )
 
         st.caption("Hover segments for details. Use the left search/select to zoom to a specific segment.")
@@ -400,7 +407,7 @@ def main():
             route_prog = compute_route_progress(df_event, ranked_ev, now=now)
             route_prog_disp = route_prog.copy()
             route_prog_disp["pct_complete"] = (route_prog_disp["pct_complete"] * 100).round(1)
-            st.dataframe(route_prog_disp, use_container_width=True, height=380)
+            st.dataframe(route_prog_disp, width="stretch", height=380)
 
     if show_table:
         st.subheader("Ranked segments (this event)")
@@ -410,7 +417,7 @@ def main():
         ]
         cols = [c for c in cols if c in ranked_ev.columns]
         show = ranked_ev[cols].copy()
-        st.dataframe(show, use_container_width=True, height=520)
+        st.dataframe(show, width="stretch", height=520)
 
     # Optional: write enriched GeoJSON artifact for this event
     with st.expander("Export ranked GeoJSON for this event"):

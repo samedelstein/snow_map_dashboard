@@ -1,109 +1,142 @@
 # Snow Map Dashboard
 
-## Requirements
+Syracuse snowplow tracking and next-service prediction. A scheduled job
+polls the city's ArcGIS Winter Operations Snow Routes layer every
+5 minutes and records change-only segment history; an hourly job trains
+gradient-boosting models (service probability at 1/2/4/8 hours plus an
+ETA regressor, with weather enrichment and bucket-baseline blending);
+Streamlit and static-site front ends render live recency and predictions
+for ~4,500 road segments.
 
-- Python 3.10+ (recommended)
-- `pip` or another Python package manager
+## Quick start
 
-Install dependencies:
+Python 3.11+ (3.12 is what CI and `runtime.txt` use).
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-```
-
-## Repository layout
-
-- `scripts/`: runnable entrypoints (Streamlit app, prediction pipeline, and snapshot wrapper).
-- `snow_map_dashboard/`: the core Python package (including the snapshot module).
-- `data/`: generated artifacts and snapshot datasets committed by automation.
-
-## Pipelines
-
-### Streamlit app
-
-The current Streamlit entrypoint is `scripts/snowplow_app.py` (the older `scripts/snow_map.py` is
-optional/legacy).
-
-```bash
 streamlit run scripts/snowplow_app.py
 ```
 
-If you want to use the Predictions tab, make sure the latest artifacts are available at
-`data/artifacts_snow/predictions_latest_prob.csv`.
+The Live tab fetches ArcGIS directly. The Predictions tab reads
+`data/artifacts_snow/predictions_latest_prob.csv` and shows a banner when
+that file is stale, so old probabilities are never presented as current.
 
-### Snapshot job
+## Which app is canonical?
 
-The snapshot job is implemented in `snow_map_dashboard.snapshot`. It pulls the latest snow route
-data from the ArcGIS feature service, writes a fresh GeoJSON file for the dashboard, and records
-changes over time.
+| File | Status | What it is |
+|---|---|---|
+| `scripts/snowplow_app.py` | **Canonical** | Live status + Predictions tabs. New work goes here. |
+| `snow_map_dashboard/streamlit_app.py` | Supported | Storm progress: lane-miles plowed + coverage replay. Unique feature set. |
+| `snow_map_dashboard/app.py` | Legacy | Near-duplicate of the canonical app. Kept for reference. |
+| `snow_map_dashboard/app_command_center.py` | Legacy | Single-view Live/Predictions mode-toggle variant. |
+| `snowplow_map/streamlit_app.py` | Legacy | Per-event segment ranking + cross-event stability. |
+| `static_site/` | Supported | Leaflet page over `scripts/export_static_site.py` output. |
 
-Run it with:
+Shared logic (recency buckets, season cutoff, ArcGIS paging,
+latest-per-segment loading, staleness) lives in
+`snow_map_dashboard/core.py` and is imported by every app, the snapshot
+job, and the static export. Fix it there, not in an app copy: duplicated
+loaders are how the "predictions collapsed to 8 segments" bug once lived
+in three files at once.
+
+The storm/season cutoff defaults to November 1 of the current season
+(UTC). Override with `SNOW_STORM_CUTOFF=YYYY-MM-DD`.
+
+## Pipelines
+
+### Snapshot job (every 5 minutes)
 
 ```bash
 python -m snow_map_dashboard.snapshot
 ```
 
-Generated files (all under `data/snapshot_snow_routes/`):
+Polls ArcGIS, writes `data/snapshot_snow_routes/latest_routes.geojson`,
+and appends a row to `snapshots.csv` only for segments whose service
+fields changed (fingerprints in `state.json`). It refuses empty,
+error-payload, or drastically shrunk responses rather than overwriting
+the last good snapshot.
 
-- `latest_routes.geojson`: the most recent full GeoJSON snapshot for map rendering.
-- `snapshots.csv`: an append-only history of route attribute changes.
-- `state.json`: a lightweight fingerprint store used to detect which features have changed since the
-  last run.
+Retention: `snapshots.csv` in the repo keeps rows from February 1, 2026
+(UTC) onward; older rows live in the git-ignored
+`data/snapshot_snow_routes/reduced/`. Note the file still grows in git
+every 5 minutes in season; moving history to release assets or object
+storage is the known next step (see below).
 
-Snapshot retention: to keep the repo size manageable, `snapshots.csv` in the repo keeps rows from
-February 1, 2026 (UTC) onward. The full history and pre-Feb-2026 rows are stored in
-`data/snapshot_snow_routes/reduced/` (git-ignored), including `snapshots_pre_2026-02.csv`.
-
-### Prediction pipeline
-
-The prediction pipeline is implemented in `scripts/snow_predict.py` and produces the latest model
-outputs for the dashboard.
+### Prediction pipeline (hourly)
 
 ```bash
-python scripts/snow_predict.py
+python scripts/snow_predict.py            # --use-remote / --snapshot-source to override input
+SNOW_PREDICT_FORCE=1 python scripts/snow_predict.py   # train even if snapshots are stale
 ```
 
-Generated files (all under `data/artifacts_snow/`):
+Trains on `snapshots.csv` with a temporal within-event split, calibration
+holdout, and monotonic horizons; hour/day features are Syracuse local
+time. Outputs in `data/artifacts_snow/`: `predictions_latest_prob.csv`
+(one row per segment), `model_metrics_prob.json`,
+`weather_data_sources.json`, bucket ladders, and
+`weather_hourly_cache.csv` (hourly NOAA weather persisted while fresh,
+because `api.weather.gov` only retains recent observations and
+retraining over an old window otherwise returns zero weather rows).
 
-- `predictions_latest_prob.csv`: latest per-segment probability predictions.
-- `model_metrics_prob.json`: model evaluation metrics.
-- `weather_data_sources.json`: weather feed metadata for the training window.
+If the newest snapshot is more than 72 hours old the job skips training
+with a warning instead of retraining hourly on stale data
+(`SNOW_PREDICT_MAX_AGE_HOURS` adjusts the threshold).
+
+### Static site export
+
+```bash
+python scripts/export_static_site.py
+```
+
+Writes `static_site/data/{live_snapshot,predictions_latest}.geojson` and
+`meta.json` (feature counts, newest prediction timestamp, staleness).
+The page loads those files and warns when predictions are stale. The
+`static-site.yml` workflow publishes to GitHub Pages on manual dispatch.
 
 ## Automation
 
-GitHub Actions workflows run the snapshot and prediction jobs on a schedule in
-`.github/workflows/snapshot.yml` and `.github/workflows/predict.yml`.
+- `.github/workflows/snapshot.yml` — every 5 minutes.
+- `.github/workflows/predict.yml` — hourly.
+- `.github/workflows/ci.yml` — tests + lint on push/PR.
+- `.github/workflows/static-site.yml` — manual Pages deploy.
 
-## Static site export
+**Known failure mode:** GitHub automatically disables scheduled
+workflows in public repositories after 60 days without repository
+activity, and bot commits do not reset that clock. That is what stopped
+this pipeline on 2026-06-02 (snapshots end 2026-04-10; the ArcGIS layer
+itself is alive and rolled to a new season). If runs stop, open
+Actions → the workflow and click **Enable workflow**. No code change can
+prevent the auto-disable; an external check on data freshness is the
+durable guard.
 
-The static site loads live data client-side (real-time when available). If the live API is blocked,
-the UI falls back to the bundled static snapshot.
+## Tests
+
+```bash
+pip install pytest ruff
+python -m pytest tests -q
+ruff check scripts snow_map_dashboard snowplow_map tests
+```
+
+Tests cover latest-per-segment loading (the 8-of-4,468 regression),
+mocked ArcGIS paging/error payloads, snapshot guards, prediction
+pipeline validation, and the committed-data contract (4,468 prediction
+segments, real buckets in the static export).
 
 ## Weather data sources
 
-The training pipeline (`snow_predict.py`) enriches each snapshot with hourly weather
-observations and alert context for Syracuse, NY.
+- NOAA/NWS hourly observations: `api.weather.gov/stations/KSYR/observations`
+  (nearest-hour join on `snapshot_ts`; snowfall rate, temperature, wind,
+  freezing-rain flag), cached to `weather_hourly_cache.csv`.
+- NWS alerts: `api.weather.gov/alerts?point=43.0481,-76.1474`, appended
+  de-duplicated by `alert_id` to `data/artifacts_snow/nws_alerts_log.csv`
+  (`alert_id`, `event`, `start_ts`, `end_ts`, `severity`, `source_url`).
 
-- NOAA/NWS hourly observations: `api.weather.gov/stations/KSYR/observations` (nearest-hour
-  join on `snapshot_ts`, engineered snowfall rate, temperature, wind, and freezing rain flag).
-- NWS alerts: `api.weather.gov/alerts?point=43.0481,-76.1474` (hourly alert indicator/count).
+## Known limitations
 
-When the model job runs, it writes `data/artifacts_snow/weather_data_sources.json` with the
-observed time coverage and row counts for each weather feed.
-
-### NWS alerts log dataset
-
-The alerts collection step appends new alert records to a dedicated dataset at
-`data/artifacts_snow/nws_alerts_log.csv`. Records are de-duplicated by `alert_id` so the
-file grows incrementally over time.
-
-Schema:
-
-- `alert_id`: NWS alert identifier (de-duplication key).
-- `event`: event name (e.g., Winter Storm Warning).
-- `start_ts`: alert start timestamp (UTC).
-- `end_ts`: alert end timestamp (UTC).
-- `severity`: NWS severity classification.
-- `source_url`: source alert URL from `api.weather.gov/alerts`.
+- `snapshots.csv` (~28 MB) and full-history GeoJSONs grow in git;
+  a shallow clone is ~97 MB. Move history out of git before next season.
+- Calibration metrics are evaluated on the calibration set itself
+  (slightly optimistic); feature medians use full data.
+- Root `Untitled*.ipynb` notebooks are exploration, not pipeline code.

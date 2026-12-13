@@ -1,8 +1,11 @@
-streamlit==1.36.0
-pandas==2.2.2
-pydeck==0.9.1
-requests==2.32.3
-plotly==5.24.1
-matplotlib==3.9.2
-numpy==1.26.4
-scikit-learn==1.5.1
+# Pinned to versions the test suite + headless app smoke tests pass on
+# (Dec 2026). The apps use width="stretch", which needs streamlit>=1.40;
+# the old mid-2024 pins (streamlit 1.36) crashed the canonical app.
+streamlit==1.68.0
+pandas==3.1.2
+pydeck==0.9.4
+requests==2.34.2
+plotly==7.2.0
+matplotlib==3.11.2
+numpy==2.5.5
+scikit-learn==1.10.0
