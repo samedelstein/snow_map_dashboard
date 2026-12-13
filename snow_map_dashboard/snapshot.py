@@ -4,12 +4,13 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-import requests
 
-BASE_QUERY_URL = (
-    "https://services6.arcgis.com/bdPqSfflsdgFRVVM/arcgis/rest/services/"
-    "Winter_Operations_Snow_Routes/FeatureServer/0/query"
-)
+try:  # package import (python -m snow_map_dashboard.snapshot)
+    from snow_map_dashboard.core import ARCGIS_QUERY_URL, fetch_arcgis_features
+except ImportError:  # pragma: no cover - direct script execution
+    from core import ARCGIS_QUERY_URL, fetch_arcgis_features  # type: ignore
+
+BASE_QUERY_URL = ARCGIS_QUERY_URL
 
 PAGE_SIZE = 2000  # layer maxRecordCount
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -53,46 +54,13 @@ CSV_FIELDS = [
 ]
 
 
-def fetch_all_features_esrijson():
+def fetch_all_features_esrijson(get=None):
     """
     Fetch ALL features with reliable paging using ESRI JSON (f=json).
     Returns a list of ESRI features: {"attributes": {...}, "geometry": {...}}.
+    Paging/error-payload guards live in core.fetch_arcgis_features.
     """
-    features_all = []
-    offset = 0
-
-    while True:
-        params = {
-            "f": "json",
-            "where": "1=1",
-            "outFields": "*",
-            "returnGeometry": "true",
-            "outSR": 4326,  # server returns lon/lat so we don't need WebMercator conversion
-            "resultOffset": offset,
-            "resultRecordCount": PAGE_SIZE,
-            # Stable ordering is required for reliable offset paging.
-            "orderByFields": "OBJECTID",
-        }
-        r = requests.get(BASE_QUERY_URL, params=params, timeout=60)
-        r.raise_for_status()
-        data = r.json()
-        # ArcGIS reports many errors as HTTP 200 with an error payload.
-        if isinstance(data, dict) and data.get("error"):
-            raise RuntimeError(f"ArcGIS query failed: {data['error']}")
-
-        batch = data.get("features", [])
-        if not batch:
-            break
-
-        features_all.extend(batch)
-
-        # If server says we exceeded transfer limit, keep paging.
-        if not data.get("exceededTransferLimit", False):
-            break
-
-        offset += len(batch)
-
-    return features_all
+    return fetch_arcgis_features(BASE_QUERY_URL, page_size=PAGE_SIZE, get=get)
 
 
 def esri_features_to_geojson_featurecollection(esri_features):
@@ -118,8 +86,17 @@ def esri_features_to_geojson_featurecollection(esri_features):
 
         coordinates = []
         for path in paths:
-            # each path is a list of [x,y]
-            coordinates.append([[pt[0], pt[1]] for pt in path])
+            if not isinstance(path, list):
+                continue
+            points = [
+                [pt[0], pt[1]]
+                for pt in path
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2
+            ]
+            if points:
+                coordinates.append(points)
+        if not coordinates:
+            continue
 
         geo_features.append(
             {
@@ -146,8 +123,16 @@ def write_latest_geojson(fc, path=LATEST_GEOJSON_PATH):
 def load_state(path=STATE_PATH):
     if not path.exists():
         return {}
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        # Silently resetting to {} would re-append every feature as a
+        # "change" and bloat snapshots.csv; fail loudly instead.
+        raise RuntimeError(
+            f"state file {path} is corrupt ({exc}); refusing to reset it. "
+            "Restore it from git or delete it deliberately."
+        ) from exc
 
 
 def save_state(state, path=STATE_PATH):
@@ -161,7 +146,14 @@ def feature_fingerprint(props: dict) -> str:
     """
     Hash only the fields we care about for "did it change?"
     """
-    payload = {k: props.get(k) for k in CHANGE_FIELDS}
+    def normalize(value):
+        # ArcGIS flips ints to floats between polls (116 vs 116.0);
+        # that jitter must not count as a change.
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        return value
+
+    payload = {k: normalize(props.get(k)) for k in CHANGE_FIELDS}
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
@@ -172,7 +164,9 @@ def append_changed_rows_from_geojson(fc, state, csv_path=SNAPSHOTS_CSV_PATH):
     Updates state in-memory; caller must save_state().
     """
     snapshot_ts = datetime.now(timezone.utc).isoformat()
-    file_exists = csv_path.exists()
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    # A zero-byte file (interrupted first run) still needs a header.
+    file_exists = csv_path.exists() and csv_path.stat().st_size > 0
     changed_count = 0
 
     with open(csv_path, "a", newline="", encoding="utf-8") as f:
@@ -213,6 +207,18 @@ def main():
 
     fc = esri_features_to_geojson_featurecollection(esri_features)
     print(f"GeoJSON features (with geometry): {len(fc['features'])}")
+
+    # A partial response (truncated paging, layer mid-republish) must not
+    # replace the full snapshot or poison state.json. The layer has held
+    # ~5,000 features all season; refuse anything under half of what
+    # state.json already knows about.
+    known = len(load_state(STATE_PATH))
+    if known and len(fc["features"]) < known // 2:
+        raise RuntimeError(
+            f"ArcGIS fetch shrunk to {len(fc['features'])} features vs "
+            f"{known} known segments; treating as partial and keeping "
+            "the previous snapshot."
+        )
 
     # Always refresh latest for your dashboard
     write_latest_geojson(fc, LATEST_GEOJSON_PATH)

@@ -1,3 +1,8 @@
+"""CANONICAL app: Live status + Predictions. Run: streamlit run scripts/snowplow_app.py
+
+Other app files are legacy variants kept for reference; see README
+"Which app is canonical?" before editing them.
+"""
 # streamlit_app.py
 import time
 import json
@@ -6,8 +11,21 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
-import requests
 import streamlit as st
+
+# Shared logic (buckets, cutoff, ArcGIS paging, latest-per-segment) lives in
+# snow_map_dashboard/core.py so fixes land once, not in every app copy.
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from snow_map_dashboard.core import (  # noqa: E402
+    classify_bucket as _core_classify_bucket,
+    default_cutoff_str,
+    enforce_probability_sanity,
+    fetch_arcgis_features,
+    format_age,
+    latest_per_segment,
+    staleness,
+)
 import pydeck as pdk
 import sys
 
@@ -34,7 +52,7 @@ GEOJSON_PATH = (
 )  # updated by scripts/snapshot_snow_routes.py
 SNAPSHOT_PATH = DATA_DIR / "snapshot_snow_routes" / "snapshots.csv"
 
-DEFAULT_CUTOFF_DATE_STR = "2025-12-01"  # UTC cutoff for "this storm"
+DEFAULT_CUTOFF_DATE_STR = default_cutoff_str()  # Nov 1 of current season; SNOW_STORM_CUTOFF overrides
 DEFAULT_PAGE_SIZE = 2000
 
 # Buckets for LIVE map (time since lastserviced)
@@ -110,42 +128,21 @@ def fetch_live_data(_cutoff_iso: str, page_size: int = DEFAULT_PAGE_SIZE):
     cutoff_dt = pd.to_datetime(_cutoff_iso, utc=True)
     now_utc = pd.Timestamp.now(tz="UTC")
 
-    offset = 0
     rows = []
-
-    while True:
-        params = {
-            "f": "json",
-            "where": "1=1",
-            "outFields": "*",
-            "returnGeometry": "true",
-            "outSR": 4326,
-            "resultOffset": offset,
-            "resultRecordCount": page_size,
-        }
-
-        r = requests.get(BASE_URL, params=params, timeout=60)
-        r.raise_for_status()
-        data = r.json()
-
-        feats = data.get("features", [])
-        if not feats:
-            break
-
-        for feat in feats:
-            attrs = feat.get("attributes", {}) or {}
-            geom = feat.get("geometry", {}) or {}
-            paths = geom.get("paths", [])
-            path = _esri_paths_to_first_path(paths)
-            if not path:
-                continue
-            row = dict(attrs)
-            row["path"] = path
-            rows.append(row)
-
-        if not data.get("exceededTransferLimit", False):
-            break
-        offset += page_size
+    try:
+        feats_all = fetch_arcgis_features(BASE_URL, page_size=page_size)
+    except Exception as exc:  # ArcGIS error payload, HTTP error, timeout
+        st.error(f"Live ArcGIS fetch failed: {exc}")
+        return pd.DataFrame(), datetime.now(timezone.utc).isoformat(), 0
+    for feat in feats_all:
+        attrs = feat.get("attributes", {}) or {}
+        geom = feat.get("geometry", {}) or {}
+        path = _esri_paths_to_first_path(geom.get("paths", []))
+        if not path:
+            continue
+        row = dict(attrs)
+        row["path"] = path
+        rows.append(row)
 
     df = pd.DataFrame(rows)
     if df.empty:
@@ -164,18 +161,7 @@ def fetch_live_data(_cutoff_iso: str, page_size: int = DEFAULT_PAGE_SIZE):
         df["miles"] = 0.0
 
     def classify_dt(dt):
-        if dt < cutoff_dt:
-            return "Never plowed (before cutoff)"
-        hours = (now_utc - dt).total_seconds() / 3600.0
-        if hours < 1:
-            return "< 1 hour"
-        if hours < 6:
-            return "1–6 hours"
-        if hours < 12:
-            return "6–12 hours"
-        if hours < 24:
-            return "12–24 hours"
-        return "> 24 hours"
+        return _core_classify_bucket(dt, now_utc, cutoff=cutoff_dt)
 
     df["bucket"] = df["lastserviced_dt"].apply(classify_dt)
     fetched_at_utc = datetime.now(timezone.utc).isoformat()
@@ -227,6 +213,8 @@ def load_predictions():
     if "bucket_priority_id" not in df.columns and "routepriority" in df.columns:
         df["bucket_priority_id"] = df["routepriority"].apply(derive_bucket_priority_id)
 
+    # One row per segment (newest), probabilities clipped/monotonic.
+    df = enforce_probability_sanity(latest_per_segment(df))
     return df
 
 
@@ -632,6 +620,16 @@ with tab_pred:
         )
         st.stop()
 
+    _level, _age_h = staleness(
+        preds["snapshot_ts"].max() if "snapshot_ts" in preds.columns else None
+    )
+    if _level != "fresh":
+        st.warning(
+            f"Predictions are {_level} ({format_age(_age_h)}; newest segment "
+            f"snapshot {preds['snapshot_ts'].max() if 'snapshot_ts' in preds.columns else 'unknown'}). "
+            "The hourly prediction job may be stalled; treat probabilities as historical."
+        )
+
     # Human-friendly event selector
     event_ranges = load_snapshot_event_ranges()
 
@@ -887,11 +885,11 @@ with tab_pred:
         if c in table.columns
     ]
 
-    st.dataframe(table[show_cols].head(500), use_container_width=True)
+    st.dataframe(table[show_cols].head(500), width="stretch")
 
     with st.expander("Show no-prediction segments (untracked)"):
         un = view[view["prediction_status"] != "OK"].copy()
         st.dataframe(
             un[["roadname", "routepriority", "snowrouteid", "prediction_status", "snowroutesegmentid"]].head(500),
-            use_container_width=True,
+            width="stretch",
         )

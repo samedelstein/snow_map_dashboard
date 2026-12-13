@@ -1,3 +1,6 @@
+"""Storm-progress app (lane-miles + coverage replay). Unique feature set,
+not a duplicate of the canonical live/predictions app.
+"""
 # streamlit_app.py
 # Syracuse Snow Routes – Storm Progress (Work + Coverage) + Live Recency Map
 #
@@ -26,6 +29,15 @@ import pandas as pd
 import pydeck as pdk
 import requests
 import streamlit as st
+
+# Shared logic (buckets, cutoff, ArcGIS paging, latest-per-segment) lives in
+# snow_map_dashboard/core.py so fixes land once, not in every app copy.
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from snow_map_dashboard.core import (  # noqa: E402
+    classify_bucket as _core_classify_bucket,
+    fetch_arcgis_features,
+)
 from zoneinfo import ZoneInfo
 
 # -----------------------------
@@ -183,45 +195,21 @@ def fetch_live_data(_cutoff_iso: str, page_size: int = DEFAULT_PAGE_SIZE):
     cutoff_dt = pd.to_datetime(_cutoff_iso, utc=True)
     now_utc = pd.Timestamp.now(tz="UTC")
 
-    offset = 0
     rows = []
-
-    while True:
-        params = {
-            "f": "json",
-            "where": "1=1",
-            "outFields": "*",
-            "returnGeometry": "true",
-            "outSR": 4326,  # ask server for WGS84
-            "resultOffset": offset,
-            "resultRecordCount": page_size,
-        }
-
-        r = requests.get(BASE_URL, params=params, timeout=60)
-        r.raise_for_status()
-        data = r.json()
-
-        feats = data.get("features", [])
-        if not feats:
-            break
-
-        for feat in feats:
-            attrs = feat.get("attributes", {}) or {}
-            geom = feat.get("geometry", {}) or {}
-            paths = geom.get("paths", [])
-
-            path = _esri_paths_to_first_path(paths)
-            if not path:
-                continue
-
-            row = dict(attrs)
-            row["path"] = path
-            rows.append(row)
-
-        if not data.get("exceededTransferLimit", False):
-            break
-
-        offset += page_size
+    try:
+        feats_all = fetch_arcgis_features(BASE_URL, page_size=page_size)
+    except Exception as exc:  # ArcGIS error payload, HTTP error, timeout
+        st.error(f"Live ArcGIS fetch failed: {exc}")
+        return pd.DataFrame(), datetime.now(timezone.utc).isoformat(), 0
+    for feat in feats_all:
+        attrs = feat.get("attributes", {}) or {}
+        geom = feat.get("geometry", {}) or {}
+        path = _esri_paths_to_first_path(geom.get("paths", []))
+        if not path:
+            continue
+        row = dict(attrs)
+        row["path"] = path
+        rows.append(row)
 
     df = pd.DataFrame(rows)
     if df.empty:
@@ -242,18 +230,7 @@ def fetch_live_data(_cutoff_iso: str, page_size: int = DEFAULT_PAGE_SIZE):
 
     # Bucket classification
     def classify_dt(dt):
-        if dt < cutoff_dt:
-            return "Never plowed (before cutoff)"
-        hours = (now_utc - dt).total_seconds() / 3600.0
-        if hours < 1:
-            return "< 1 hour"
-        if hours < 6:
-            return "1–6 hours"
-        if hours < 12:
-            return "6–12 hours"
-        if hours < 24:
-            return "12–24 hours"
-        return "> 24 hours"
+        return _core_classify_bucket(dt, now_utc, cutoff=cutoff_dt)
 
     df["bucket"] = df["lastserviced_dt"].apply(classify_dt)
 
@@ -269,7 +246,22 @@ def fetch_live_data(_cutoff_iso: str, page_size: int = DEFAULT_PAGE_SIZE):
 # -----------------------------
 @st.cache_data(ttl=1800, show_spinner=False)
 def load_nws_alerts_url(url: str) -> pd.DataFrame:
-    df = pd.read_csv(url)
+    # Local copy first: it is committed by the predict job, and reading it
+    # avoids a no-timeout network fetch on every app start. Remote is only
+    # a fallback, with a timeout, and failure degrades to manual storm mode.
+    local = ARTIFACTS_DIR / "nws_alerts_log.csv"
+    try:
+        if local.exists():
+            df = pd.read_csv(local)
+        else:
+            import io
+
+            resp = requests.get(url, timeout=15)
+            resp.raise_for_status()
+            df = pd.read_csv(io.StringIO(resp.text))
+    except Exception as exc:
+        st.warning(f"Could not load NWS alerts ({exc}); using manual storm window.")
+        return pd.DataFrame(columns=["event", "start_ts", "end_ts", "severity"])
     df = df.drop_duplicates(subset=["event", "start_ts", "end_ts", "severity"])
     df["start_ts"] = pd.to_datetime(df.get("start_ts"), utc=True, errors="coerce")
     df["end_ts"] = pd.to_datetime(df.get("end_ts"), utc=True, errors="coerce")
@@ -509,8 +501,6 @@ def compute_storm_work_and_coverage(
 # Plot: NYT-ish hourly bar chart (ET)
 # -----------------------------
 def plot_hourly_lane_miles(hourly_work: pd.DataFrame, storm_start_et: pd.Timestamp, now_et: pd.Timestamp):
-    import matplotlib.dates as mdates
-    import matplotlib.pyplot as plt
 
     fig, ax = plt.subplots(figsize=(12.5, 4.3), layout="constrained")
 
@@ -598,11 +588,11 @@ with st.sidebar:
     if alerts.empty:
         st.warning("No NWS alerts found; using manual storm start/end.")
         storm_start_utc = pd.to_datetime(
-            st.text_input("Storm start (UTC)", "2025-12-28 14:01:00+00:00"),
+            st.text_input("Storm start (UTC)", (pd.Timestamp.now(tz="UTC") - pd.Timedelta(hours=48)).strftime("%Y-%m-%d %H:%M:%S+00:00")),
             utc=True, errors="coerce"
         )
         storm_end_utc = pd.to_datetime(
-            st.text_input("Storm end (UTC)", "2025-12-29 23:59:00+00:00"),
+            st.text_input("Storm end (UTC)", pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d %H:%M:%S+00:00")),
             utc=True, errors="coerce"
         )
         if pd.isna(storm_start_utc) or pd.isna(storm_end_utc) or storm_end_utc <= storm_start_utc:
@@ -758,14 +748,14 @@ else:
         hovermode="x unified",
     )
     fig.update_traces(hovertemplate="%{x|%b %d, %I:%M %p ET}<br>Lane-miles: %{y:.0f}<extra></extra>")
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
 with st.expander("Show hourly tables (debug)"):
     st.write("Hourly lane-miles:")
-    st.dataframe(hourly_work, use_container_width=True)
+    st.dataframe(hourly_work, width="stretch")
 
     st.write("Hourly new coverage miles:")
-    st.dataframe(hourly_cov_new, use_container_width=True)
+    st.dataframe(hourly_cov_new, width="stretch")
 
 # -----------------------------
 # Live API recency map (your existing style)
@@ -894,7 +884,7 @@ st.pydeck_chart(
             )
         },
     ),
-    use_container_width=True,
+    width="stretch",
 )
 
 
@@ -903,5 +893,5 @@ with st.expander("Raw live rows (sample)"):
         df_live[
             ["OBJECTID", "roadname", "bucket", "miles", "lastserviced_dt", "servicestatus", "passes"]
         ].head(500),
-        use_container_width=True,
+        width="stretch",
     )

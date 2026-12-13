@@ -6,7 +6,18 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+import sys
+
 import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from snow_map_dashboard.core import (  # noqa: E402
+    BUCKET_DISPLAY_LABELS,
+    classify_bucket as _classify_bucket,
+    latest_per_segment,
+    parse_timestamp,
+    staleness,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -15,25 +26,7 @@ SNAPSHOT_GEOJSON = DATA_DIR / "snapshot_snow_routes" / "latest_routes.geojson"
 PREDICTIONS_CSV = DATA_DIR / "artifacts_snow" / "predictions_latest_prob.csv"
 STATIC_SITE_DIR = REPO_ROOT / "static_site" / "data"
 
-DEFAULT_CUTOFF_DATE_STR = "2025-12-01"
 
-BUCKET_ORDER = [
-    "Never plowed (before cutoff)",
-    "> 24 hours",
-    "12–24 hours",
-    "6–12 hours",
-    "1–6 hours",
-    "< 1 hour",
-]
-
-BUCKET_DISPLAY_LABELS = {
-    "Never plowed (before cutoff)": "⬜ Never plowed (before cutoff)",
-    "> 24 hours": "🟥 > 24 hours",
-    "12–24 hours": "🟥 12–24 hours",
-    "6–12 hours": "🟧 6–12 hours",
-    "1–6 hours": "🟨 1–6 hours",
-    "< 1 hour": "🟩 < 1 hour",
-}
 
 
 def format_probability(value: float | None) -> str:
@@ -72,24 +65,11 @@ def eta_tier(value: float | None) -> tuple[str, int]:
     return "8+ hours", 4
 
 
-def classify_bucket(lastserviced_ts: pd.Timestamp | None, snapshot_ts: pd.Timestamp) -> str | None:
-    if lastserviced_ts is None or pd.isna(lastserviced_ts):
-        return None
-    cutoff_dt = pd.to_datetime(DEFAULT_CUTOFF_DATE_STR, utc=True, errors="coerce")
-    if pd.isna(cutoff_dt):
-        cutoff_dt = pd.Timestamp.min.tz_localize("UTC")
-    if lastserviced_ts < cutoff_dt:
-        return BUCKET_ORDER[0]
-    hours = (snapshot_ts - lastserviced_ts).total_seconds() / 3600.0
-    if hours < 1:
-        return BUCKET_ORDER[5]
-    if hours < 6:
-        return BUCKET_ORDER[4]
-    if hours < 12:
-        return BUCKET_ORDER[3]
-    if hours < 24:
-        return BUCKET_ORDER[2]
-    return BUCKET_ORDER[1]
+def classify_bucket(lastserviced_ts, snapshot_ts) -> str:
+    """Bucket via core (handles epoch-ms and ISO lastserviced alike)."""
+    # Cutoff follows the snapshot's season, not today's, so re-exporting
+    # historical data does not relabel everything "never plowed".
+    return _classify_bucket(lastserviced_ts, snapshot_ts)
 
 
 def load_geojson(path: Path) -> dict:
@@ -117,17 +97,7 @@ def build_predictions_geojson(snapshot_geojson: dict, predictions_df: pd.DataFra
         return {"type": "FeatureCollection", "features": []}
 
     predictions = predictions_df.copy()
-    if "snapshot_ts" in predictions.columns:
-        predictions["snapshot_ts"] = pd.to_datetime(predictions["snapshot_ts"], utc=True, errors="coerce")
-        # predictions_latest_prob.csv holds the latest row per segment, and
-        # snapshot_ts differs per segment (snapshots are change-only), so
-        # keep the newest row per segment rather than the global max ts.
-        if "snowroutesegmentid" in predictions.columns:
-            predictions = (
-                predictions.sort_values("snapshot_ts")
-                .groupby("snowroutesegmentid", as_index=False)
-                .tail(1)
-            )
+    predictions = latest_per_segment(predictions)
     if "snowroutesegmentid" in predictions.columns:
         predictions["snowroutesegmentid"] = predictions["snowroutesegmentid"].astype(str)
 
@@ -172,7 +142,10 @@ def build_predictions_geojson(snapshot_geojson: dict, predictions_df: pd.DataFra
         if not isinstance(snapshot_ts, pd.Timestamp) or pd.isna(snapshot_ts):
             snapshot_ts = pd.Timestamp.now(tz="UTC")
         lastserviced = row.get("lastserviced")
-        lastserviced_ts = pd.to_datetime(lastserviced, utc=True, unit="ms", errors="coerce")
+        # lastserviced is ISO text in the predictions CSV and epoch-ms in
+        # raw ArcGIS data; parse_timestamp accepts both. (unit="ms" on ISO
+        # text silently produced NaT and a None bucket for every segment.)
+        lastserviced_ts = parse_timestamp(lastserviced)
         bucket = classify_bucket(lastserviced_ts, snapshot_ts)
         props["bucket"] = bucket
         props["bucket_label"] = BUCKET_DISPLAY_LABELS.get(bucket, "Unknown")
@@ -211,11 +184,32 @@ def main() -> None:
     write_json(STATIC_SITE_DIR / "predictions_latest.geojson", predictions_geojson)
 
     now = datetime.now(timezone.utc).isoformat()
+    pred_ts = (
+        pd.to_datetime(preds["snapshot_ts"], utc=True, errors="coerce").max()
+        if not preds.empty and "snapshot_ts" in preds.columns
+        else pd.NaT
+    )
+    level, age_h = staleness(pred_ts)
     meta = {
         "generated_at": now,
-        "live_snapshot": {"generated_at": now},
-        "predictions": {"generated_at": now},
+        "live_snapshot": {
+            "generated_at": now,
+            "feature_count": len(snapshot_geojson.get("features", [])),
+        },
+        "predictions": {
+            "generated_at": now,
+            "feature_count": len(predictions_geojson.get("features", [])),
+            "newest_snapshot_ts": None if pd.isna(pred_ts) else pred_ts.isoformat(),
+            "staleness": level,
+            "age_hours": age_h,
+        },
     }
+    if level in {"stale", "old", "unknown"}:
+        print(
+            f"WARNING: predictions are {level} "
+            f"(newest snapshot_ts={meta['predictions']['newest_snapshot_ts']}); "
+            "the static site will show old data."
+        )
     write_json(STATIC_SITE_DIR / "meta.json", meta)
 
 

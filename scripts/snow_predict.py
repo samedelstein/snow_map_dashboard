@@ -56,6 +56,7 @@ ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
 ALERT_LOG_PATH = str(ARTIFACT_DIR / "nws_alerts_log.csv")
 BUCKET_LADDER_PATH = ARTIFACT_DIR / "bucket_ladder.csv"
 BUCKET_LADDER_PRIORITY_PATH = ARTIFACT_DIR / "bucket_ladder_priority.csv"
+WEATHER_CACHE_PATH = ARTIFACT_DIR / "weather_hourly_cache.csv"
 
 NOAA_STATION_ID = "KSYR"
 NWS_POINT = "43.0481,-76.1474"
@@ -361,23 +362,43 @@ def _fit_prefit_calibrator(
 # -----------------------------
 # Load snapshots
 # -----------------------------
+REQUIRED_SNAPSHOT_COLS = [TS, EVENT, SEG]
+
+
 def load_snapshots(source: str) -> pd.DataFrame:
     df = pd.read_csv(source)
+    missing = [c for c in REQUIRED_SNAPSHOT_COLS if c not in df.columns]
+    if missing:
+        raise ValueError(
+            f"snapshot source {source!r} is missing required columns "
+            f"{missing}; found {list(df.columns)}"
+        )
     df[TS] = pd.to_datetime(df[TS], utc=True, errors="coerce")
 
     for c in ["lastserviced", "lastserviceleft", "lastserviceright"]:
         if c in df.columns:
             df[c] = pd.to_datetime(df[c], unit="ms", utc=True, errors="coerce")
+        else:
+            df[c] = pd.NaT
 
-    df["routepriority"] = df.get("routepriority", "Unknown").fillna("Unknown")
-    df["snowrouteid"] = df.get("snowrouteid", "Unknown").fillna("Unknown")
-    df["roadname"] = df.get("roadname", "Unknown").fillna("Unknown")
+    for c in ["routepriority", "snowrouteid", "roadname"]:
+        if c not in df.columns:
+            df[c] = "Unknown"
+        df[c] = df[c].fillna("Unknown")
 
     for c in ["passes", "passesleft", "passesright"]:
-        df[c] = pd.to_numeric(df.get(c, 0), errors="coerce").fillna(0)
+        if c not in df.columns:
+            df[c] = 0
+        df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0)
 
-    df["segmentlength"] = pd.to_numeric(df.get("segmentlength"), errors="coerce")
+    if "segmentlength" not in df.columns:
+        df["segmentlength"] = np.nan
+    df["segmentlength"] = pd.to_numeric(df["segmentlength"], errors="coerce")
+    before = len(df)
     df = df[df[TS].notna() & df[EVENT].notna() & df[SEG].notna()].copy()
+    dropped = before - len(df)
+    if dropped:
+        print(f"load_snapshots: dropped {dropped} rows with missing ts/event/segment")
     return df
 
 
@@ -498,6 +519,58 @@ def load_noaa_observations(start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFra
     return pd.DataFrame(rows)
 
 
+WEATHER_FEATURE_COLS = [
+    "hour_bucket",
+    "temp_c",
+    "wind_speed_mps",
+    "wind_gust_mps",
+    "snowfall_rate_mmhr",
+    "freezing_rain",
+    "temp_c_lag1",
+    "snowfall_rate_mmhr_lag1",
+    "wind_speed_mps_lag1",
+    "wind_gust_mps_lag1",
+    "temp_c_lag2",
+    "snowfall_rate_mmhr_lag2",
+    "wind_speed_mps_lag2",
+    "wind_gust_mps_lag2",
+    "temp_c_lag3",
+    "snowfall_rate_mmhr_lag3",
+    "wind_speed_mps_lag3",
+    "wind_gust_mps_lag3",
+]
+
+
+def load_weather_cache(path: Path = WEATHER_CACHE_PATH) -> pd.DataFrame:
+    if not Path(path).exists():
+        return pd.DataFrame(columns=WEATHER_FEATURE_COLS)
+    try:
+        cached = pd.read_csv(path)
+    except Exception as exc:  # corrupt cache must not kill training
+        print(f"::warning::weather cache unreadable ({exc}); ignoring it.")
+        return pd.DataFrame(columns=WEATHER_FEATURE_COLS)
+    if "hour_bucket" not in cached.columns:
+        return pd.DataFrame(columns=WEATHER_FEATURE_COLS)
+    cached["hour_bucket"] = pd.to_datetime(cached["hour_bucket"], utc=True, errors="coerce")
+    return cached.dropna(subset=["hour_bucket"]).sort_values("hour_bucket")
+
+
+def persist_weather_cache(hourly: pd.DataFrame, path: Path = WEATHER_CACHE_PATH) -> None:
+    """Merge freshly fetched hourly weather into the committed cache."""
+    if hourly.empty or "hour_bucket" not in hourly.columns:
+        return
+    fresh = hourly.reindex(columns=WEATHER_FEATURE_COLS)
+    combined = pd.concat([load_weather_cache(path), fresh], ignore_index=True)
+    combined = (
+        combined.drop_duplicates(subset=["hour_bucket"], keep="last")
+        .sort_values("hour_bucket")
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    combined.to_csv(tmp, index=False)
+    tmp.replace(path)
+
+
 def build_weather_features(
     df: pd.DataFrame,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
@@ -509,6 +582,34 @@ def build_weather_features(
 
     obs = load_noaa_observations(start, end)
     if obs.empty:
+        # api.weather.gov only retains recent observations, so retraining
+        # over a months-old window returns zero rows. That used to silently
+        # strip every weather feature (weather_data_sources.json showed
+        # rows: 0 for the final June 2026 runs). Fall back to the committed
+        # hourly cache accumulated while the data was fresh.
+        cached = load_weather_cache()
+        if not cached.empty:
+            in_window = cached[
+                (cached["hour_bucket"] >= start) & (cached["hour_bucket"] <= end)
+            ]
+            if not in_window.empty:
+                print(
+                    "::warning::NOAA returned no observations for "
+                    f"{start}..{end}; using {len(in_window)} cached hourly rows."
+                )
+                return in_window.reset_index(drop=True), {
+                    "observations": {
+                        "start": str(in_window["hour_bucket"].min()),
+                        "end": str(in_window["hour_bucket"].max()),
+                        "rows": int(len(in_window)),
+                        "source": "weather_hourly_cache.csv",
+                    },
+                    "station_id": NOAA_STATION_ID,
+                }
+        print(
+            "::warning::NOAA returned no observations and no weather cache "
+            "covers the training window; weather features will be empty."
+        )
         return pd.DataFrame(), {
             "observations": {"start": str(start), "end": str(end), "rows": 0},
             "station_id": NOAA_STATION_ID,
@@ -540,6 +641,7 @@ def build_weather_features(
         hourly[f"wind_speed_mps_lag{lag}"] = hourly["wind_speed_mps"].shift(lag)
         hourly[f"wind_gust_mps_lag{lag}"] = hourly["wind_gust_mps"].shift(lag)
 
+    persist_weather_cache(hourly)
     weather_meta = {
         "station_id": NOAA_STATION_ID,
         "observations": {
@@ -736,14 +838,17 @@ def add_features(
     alerts_hourly: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     f = df.sort_values([EVENT, SEG, TS]).copy()
-    for c, default in [
-        ("storm_id", "no_storm"),
-        ("storm_operational_start", pd.NaT),
-        ("storm_operational_end", pd.NaT),
-        ("storm_severity_max", "Unknown"),
-    ]:
+    if "storm_id" not in f.columns:
+        f["storm_id"] = "no_storm"
+    for c in ("storm_operational_start", "storm_operational_end"):
         if c not in f.columns:
-            f[c] = default
+            # Typed NaT series; a scalar pd.NaT default makes an object
+            # column whose comparisons raise on pandas >= 2.
+            f[c] = pd.Series(pd.NaT, index=f.index, dtype="datetime64[ns, UTC]")
+        else:
+            f[c] = pd.to_datetime(f[c], utc=True, errors="coerce")
+    if "storm_severity_max" not in f.columns:
+        f["storm_severity_max"] = "Unknown"
 
     f["priority_num"] = f["routepriority"].str.extract(r"(\d+)").astype(float)
     route_label = (
@@ -763,8 +868,12 @@ def add_features(
     f["route_key"] = route_key
     f["bucket_priority_id"] = priority_label
     f["bucket_id"] = priority_label + "-R" + route_key
-    f["hour"] = f[TS].dt.hour
-    f["dow"] = f[TS].dt.weekday
+    # Plow schedules follow Syracuse local time, not UTC: 07:00 UTC is
+    # 02:00/03:00 in Syracuse. Hour/day features must be America/New_York
+    # or the model learns a shifted daily cycle (and a DST discontinuity).
+    local_ts = f[TS].dt.tz_convert("America/New_York")
+    f["hour"] = local_ts.dt.hour
+    f["dow"] = local_ts.dt.day_of_week
     f["hours_since_last_service"] = (f[TS] - f["lastserviced"]).dt.total_seconds() / 3600
 
     denom = f["segmentlength"].replace(0, np.nan)
@@ -1536,13 +1645,23 @@ def train_models(
             }
 
         if not X_test.empty and y_test.nunique() >= 2:
+            # Importance is diagnostic; a 5k-row sample ranks features the
+            # same at a fraction of the cost of the full test set.
+            if len(X_test) > 5000:
+                sample_idx = X_test.sample(5000, random_state=42).index
+                X_perm, y_perm = X_test.loc[sample_idx], y_test.loc[sample_idx]
+            else:
+                X_perm, y_perm = X_test, y_test
             perm = permutation_importance(
                 clf,
-                X_test,
-                y_test,
+                X_perm,
+                y_perm,
                 n_repeats=10,
                 random_state=42,
                 scoring="roc_auc",
+                # 46 features x 10 repeats x 4 horizons, single-threaded
+                # by default; this dominated the hourly job's runtime.
+                n_jobs=-1,
             )
             ranked = sorted(
                 [
@@ -1671,9 +1790,12 @@ def predict_latest(
     priority_ladder: pd.DataFrame | None = None,
     thresholds: dict[int, float] | None = None,
 ) -> pd.DataFrame:
+    # Latest row per segment across ALL events. Grouping by (event,
+    # segment) keeps a stale row from every past event for each segment,
+    # so the "latest" predictions file grows duplicate segments each storm.
     latest = (
-        df.sort_values([EVENT, SEG, TS])
-        .groupby([EVENT, SEG], as_index=False)
+        df.sort_values([SEG, TS], kind="mergesort")
+        .groupby([SEG], as_index=False)
         .tail(1)
         .copy()
     )
@@ -1763,7 +1885,24 @@ def main() -> None:
 
     snapshots = load_snapshots(snapshot_source)
     if snapshots.empty:
-        print("No snapshots loaded; exiting without training.")
+        # Exit nonzero: a green run that trained on nothing is how stale
+        # predictions stay "current" for months.
+        raise SystemExit(
+            f"No snapshots loaded from {snapshot_source!r}; refusing to "
+            "publish predictions trained on nothing."
+        )
+    newest = snapshots[TS].max()
+    age_hours = (pd.Timestamp.now(tz="UTC") - newest).total_seconds() / 3600.0
+    max_age = float(os.getenv("SNOW_PREDICT_MAX_AGE_HOURS", "72"))
+    if age_hours > max_age and os.getenv("SNOW_PREDICT_FORCE") != "1":
+        # Off-season / snapshot pipeline down: retraining hourly on the
+        # same old data only churns commits (and, once NOAA retention
+        # expires, degrades the model). Skip loudly instead.
+        print(
+            f"::warning::Newest snapshot is {age_hours:.0f}h old "
+            f"({newest}); skipping prediction run. Set "
+            "SNOW_PREDICT_FORCE=1 to train anyway."
+        )
         return
 
     geo_df = load_geojson_features(GEOJSON_PATH)
@@ -1877,7 +2016,10 @@ def main() -> None:
         thresholds=threshold_values,
     )
     pred_path = ARTIFACT_DIR / "predictions_latest_prob.csv"
-    pred_latest.to_csv(pred_path, index=False)
+    # Atomic write: the dashboard must never read a half-written CSV.
+    tmp_pred = pred_path.with_suffix(".csv.tmp")
+    pred_latest.to_csv(tmp_pred, index=False)
+    tmp_pred.replace(pred_path)
 
     bucket_ladder.to_csv(BUCKET_LADDER_PATH, index=False)
     priority_ladder.to_csv(BUCKET_LADDER_PRIORITY_PATH, index=False)
