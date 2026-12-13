@@ -70,10 +70,15 @@ def fetch_all_features_esrijson():
             "outSR": 4326,  # server returns lon/lat so we don't need WebMercator conversion
             "resultOffset": offset,
             "resultRecordCount": PAGE_SIZE,
+            # Stable ordering is required for reliable offset paging.
+            "orderByFields": "OBJECTID",
         }
         r = requests.get(BASE_QUERY_URL, params=params, timeout=60)
         r.raise_for_status()
         data = r.json()
+        # ArcGIS reports many errors as HTTP 200 with an error payload.
+        if isinstance(data, dict) and data.get("error"):
+            raise RuntimeError(f"ArcGIS query failed: {data['error']}")
 
         batch = data.get("features", [])
         if not batch:
@@ -85,7 +90,7 @@ def fetch_all_features_esrijson():
         if not data.get("exceededTransferLimit", False):
             break
 
-        offset += PAGE_SIZE
+        offset += len(batch)
 
     return features_all
 
@@ -131,8 +136,11 @@ def esri_features_to_geojson_featurecollection(esri_features):
 
 
 def write_latest_geojson(fc, path=LATEST_GEOJSON_PATH):
-    with open(path, "w", encoding="utf-8") as f:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(fc, f)
+    tmp.replace(path)
 
 
 def load_state(path=STATE_PATH):
@@ -199,6 +207,9 @@ def append_changed_rows_from_geojson(fc, state, csv_path=SNAPSHOTS_CSV_PATH):
 def main():
     esri_features = fetch_all_features_esrijson()
     print(f"Fetched ESRI features: {len(esri_features)}")
+    if not esri_features:
+        # Never overwrite the last good snapshot with an empty one.
+        raise RuntimeError("ArcGIS returned no features; keeping previous snapshot.")
 
     fc = esri_features_to_geojson_featurecollection(esri_features)
     print(f"GeoJSON features (with geometry): {len(fc['features'])}")

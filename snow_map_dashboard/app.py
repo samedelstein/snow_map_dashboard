@@ -217,11 +217,20 @@ def load_latest_predictions(path: Path) -> pd.DataFrame:
         return df
 
     df["snapshot_ts"] = pd.to_datetime(df["snapshot_ts"], utc=True, errors="coerce")
-    latest_ts = df["snapshot_ts"].max()
-    if pd.isna(latest_ts):
+    if df["snapshot_ts"].isna().all():
         return pd.DataFrame()
 
-    latest = df[df["snapshot_ts"] == latest_ts].copy()
+    # The predictions file holds the latest row per segment and snapshot_ts
+    # differs per segment, so keep the newest row per segment.
+    if "snowroutesegmentid" in df.columns:
+        latest = (
+            df.sort_values("snapshot_ts")
+            .groupby("snowroutesegmentid", as_index=False)
+            .tail(1)
+            .copy()
+        )
+    else:
+        latest = df[df["snapshot_ts"] == df["snapshot_ts"].max()].copy()
     if "snowroutesegmentid" in latest.columns:
         latest["snowroutesegmentid"] = latest["snowroutesegmentid"].astype(str)
     keep_cols = [

@@ -119,9 +119,15 @@ def build_predictions_geojson(snapshot_geojson: dict, predictions_df: pd.DataFra
     predictions = predictions_df.copy()
     if "snapshot_ts" in predictions.columns:
         predictions["snapshot_ts"] = pd.to_datetime(predictions["snapshot_ts"], utc=True, errors="coerce")
-        latest_ts = predictions["snapshot_ts"].max()
-        if not pd.isna(latest_ts):
-            predictions = predictions[predictions["snapshot_ts"] == latest_ts]
+        # predictions_latest_prob.csv holds the latest row per segment, and
+        # snapshot_ts differs per segment (snapshots are change-only), so
+        # keep the newest row per segment rather than the global max ts.
+        if "snowroutesegmentid" in predictions.columns:
+            predictions = (
+                predictions.sort_values("snapshot_ts")
+                .groupby("snowroutesegmentid", as_index=False)
+                .tail(1)
+            )
     if "snowroutesegmentid" in predictions.columns:
         predictions["snowroutesegmentid"] = predictions["snowroutesegmentid"].astype(str)
 
